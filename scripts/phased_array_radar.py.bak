@@ -1,0 +1,597 @@
+"""
+╔══════════════════════════════════════════════════════════════╗
+║         PHASED ARRAY RADAR SIMULATOR — UNCONVENTIONAL        ║
+║   Arbitrary 3D element placement | Dynamic beam steering     ║
+╚══════════════════════════════════════════════════════════════╝
+
+HOW TO RUN:
+    python phased_array_radar.py
+
+QUICK PRESETS (just paste at the element input prompt):
+    Linear  (5 el): 0 0 0 | 0.5 0 0 | 1 0 0 | 1.5 0 0 | 2 0 0
+    Planar  (4 el): 0 0 0 | 0.5 0 0 | 0 0.5 0 | 0.5 0.5 0
+    Spiral  (6 el): use preset option 3
+    Random  3D   : use preset option 4
+
+DEPENDENCIES:
+    pip install numpy matplotlib
+"""
+
+import sys
+import csv
+import numpy as np
+import matplotlib
+import matplotlib.pyplot as plt
+import matplotlib.gridspec as gridspec
+from matplotlib.widgets import Slider, Button, RadioButtons
+from mpl_toolkits.mplot3d import Axes3D
+from matplotlib.colors import Normalize
+from matplotlib import cm
+
+# ─────────────────────────────────────────────
+#  PHYSICS CONSTANTS (normalized to wavelength)
+# ─────────────────────────────────────────────
+
+# freq = float(input("Enter Frequency : "))
+# LAMBDA = 299792458/freq
+LAMBDA = 1.0
+K      = 2 * np.pi / LAMBDA   # wave-number
+
+# Resolution for pattern computation (higher = sharper but slower)
+THETA_RES = 72   # elevation samples
+PHI_RES   = 144  # azimuth samples
+
+# ─────────────────────────────────────────────
+#  CORE MATH
+# ─────────────────────────────────────────────
+
+def steering_phases(positions: np.ndarray, theta_s: float, phi_s: float) -> np.ndarray:
+    """Phase shift applied to each element to steer towards (theta_s, phi_s)."""
+    ux = np.sin(theta_s) * np.cos(phi_s)
+    uy = np.sin(theta_s) * np.sin(phi_s)
+    uz = np.cos(theta_s)
+    return -K * (positions[:, 0] * ux + positions[:, 1] * uy + positions[:, 2] * uz)
+
+
+def array_factor(positions: np.ndarray,
+                 THETA: np.ndarray, PHI: np.ndarray,
+                 theta_s: float, phi_s: float) -> np.ndarray:
+    """
+    Vectorised Array Factor over a (THETA, PHI) meshgrid.
+    Returns complex AF array with shape == THETA.shape
+    """
+    N   = len(positions)
+    α   = steering_phases(positions, theta_s, phi_s)   # (N,)
+
+    # Direction cosines for every observation point — shape (3, m, n)
+    sx  = np.sin(THETA) * np.cos(PHI)
+    sy  = np.sin(THETA) * np.sin(PHI)
+    sz  = np.cos(THETA)
+
+    # Expand dims to broadcast over arbitrary input shape
+    # sx/sy/sz shape: THETA.shape  (could be 1D or 2D)
+    # positions: (N,)  →  (N, 1, ...) to broadcast over THETA dims
+    extra_dims = sx.ndim   # 1 for cut calls, 2 for meshgrid calls
+    sl = (slice(None),) + (None,) * extra_dims   # e.g. (slice, None, None)
+
+    phase = K * (
+        positions[:, 0][sl] * sx +
+        positions[:, 1][sl] * sy +
+        positions[:, 2][sl] * sz
+    ) + α[sl]
+
+    AF = np.sum(np.exp(1j * phase), axis=0)   # shape == THETA.shape
+    return AF
+
+
+def compute_pattern(positions, theta_s_deg, phi_s_deg, res_t=THETA_RES, res_p=PHI_RES):
+    """Full 3-D radiation pattern. Returns Cartesian X,Y,Z and normalised |AF|²."""
+    ts = np.radians(theta_s_deg)
+    ps = np.radians(phi_s_deg)
+
+    theta = np.linspace(0, np.pi, res_t)
+    phi   = np.linspace(0, 2 * np.pi, res_p)
+    THETA, PHI = np.meshgrid(theta, phi)
+
+    AF      = array_factor(positions, THETA, PHI, ts, ps)
+    pat     = (np.abs(AF) / len(positions)) ** 2   # normalized power pattern
+
+    X = pat * np.sin(THETA) * np.cos(PHI)
+    Y = pat * np.sin(THETA) * np.sin(PHI)
+    Z = pat * np.cos(THETA)
+    return X, Y, Z, pat, THETA, PHI
+
+
+def azimuth_cut(positions, theta_s_deg, phi_s_deg, samples=360):
+    """1-D cut at fixed theta = theta_steer, sweep phi 0→360°."""
+    ts  = np.radians(theta_s_deg)
+    ps  = np.radians(phi_s_deg)
+    phi = np.linspace(0, 2 * np.pi, samples)
+    tht = np.full_like(phi, ts)
+    AF  = array_factor(positions, tht, phi, ts, ps)
+    return np.degrees(phi), 20 * np.log10(np.abs(AF) / len(positions) + 1e-12)
+
+
+def elevation_cut(positions, theta_s_deg, phi_s_deg, samples=180):
+    """1-D cut at fixed phi = phi_steer, sweep theta 0→180°."""
+    ts  = np.radians(theta_s_deg)
+    ps  = np.radians(phi_s_deg)
+    tht = np.linspace(0, np.pi, samples)
+    phi = np.full_like(tht, ps)
+    AF  = array_factor(positions, tht, phi, ts, ps)
+    return np.degrees(tht), 20 * np.log10(np.abs(AF) / len(positions) + 1e-12)
+
+
+# ─────────────────────────────────────────────
+#  PRESET ARRAY GEOMETRIES
+# ─────────────────────────────────────────────
+
+PRESETS = {
+    "1": {
+        "name": "Uniform Linear (8 el)",
+        "positions": np.array([[i * 0.5, 0, 0] for i in range(8)], dtype=float)
+    },
+    "2": {
+        "name": "Uniform Planar 4×4 (16 el)",
+        "positions": np.array([[i * 0.5, j * 0.5, 0]
+                                for i in range(4) for j in range(4)], dtype=float)
+    },
+    "3": {
+        "name": "Archimedes Spiral (12 el)",
+        "positions": np.array([
+            [0.1 * t * np.cos(t), 0.1 * t * np.sin(t), 0]
+            for t in np.linspace(0, 4 * np.pi, 12)
+        ], dtype=float)
+    },
+    "4": {
+        "name": "Helix / 3-D Spiral (10 el)",
+        "positions": np.array([
+            [0.5 * np.cos(t), 0.5 * np.sin(t), 0.3 * t]
+            for t in np.linspace(0, 3 * np.pi, 10)
+        ], dtype=float)
+    },
+    "5": {
+        "name": "Random 3-D Cluster (12 el, fixed seed)",
+        "positions": (lambda rng:
+            np.column_stack([rng.uniform(-1.5, 1.5, 12),
+                             rng.uniform(-1.5, 1.5, 12),
+                             rng.uniform(-0.5, 0.5, 12)])
+        )(np.random.default_rng(42))
+    },
+    "6": {
+        "name": "Circular Ring (8 el)",
+        "positions": np.array([
+            [np.cos(t), np.sin(t), 0]
+            for t in np.linspace(0, 2 * np.pi, 9)[:-1]
+        ], dtype=float)
+    },
+}
+
+
+# ─────────────────────────────────────────────
+#  USER INPUT (CLI)
+# ─────────────────────────────────────────────
+
+def cli_input() -> np.ndarray:
+    print("\n" + "═" * 60)
+    print("  🛰  PHASED ARRAY RADAR SIMULATOR — Element Setup")
+    print("═" * 60)
+    print("\nChoose input mode:\n")
+    print("  [1]  Create custom geometry")
+    print("  [2]  Load a preset geometry\n")
+
+    mode = input("  Mode [1/2]: ").strip()
+
+    if mode == "2":
+        print("\n  Available presets:")
+        for k, v in PRESETS.items():
+            print(f"    [{k}]  {v['name']}")
+        choice = input("\n  Select preset: ").strip()
+        if choice in PRESETS:
+            pos = PRESETS[choice]["positions"]
+            print(f"\n  ✔ Loaded: {PRESETS[choice]['name']} ({len(pos)} elements)")
+            return pos
+        else:
+            print("  Invalid choice — defaulting to preset 1")
+            return PRESETS["1"]["positions"]
+
+    # Manual entry
+    print()
+    while True:
+        try:
+            print("\nChoose custom mode:\n")
+            print("  [1]  Manual input")
+            print("  [2]  Load CSV file\n")
+
+            manualmode = input("  Custom Mode [1/2]: ").strip()
+            N = int(input("  Number of elements: "))
+            if N < 1:
+                raise ValueError
+            break
+        except ValueError:
+            print("  ✘ Please enter a positive integer.")
+
+
+    positions = []
+    if manualmode == '1':
+        print(f"\n  Enter (x y z) for each element [in units of λ]:")
+        print("  Example: 0 0 0   or   0.5 0.25 -0.1\n")
+        for i in range(N):
+            while True:
+                raw = input(f"    Element {i+1:>2}: ").strip().split()
+                try:
+                    x, y, z = float(raw[0]), float(raw[1]), float(raw[2])
+                    positions.append([x, y, z])
+                    break
+                except:
+                    print("    ✘ Need exactly 3 numbers. Try again.")
+    else:
+        filename = input("  Enter name of file : ")
+        with open('../positions/'+filename, mode='r') as file:
+            reader = csv.DictReader(file) 
+            for row in reader:
+                # Access by position: 0=x, 1=y, 2=z
+                x, y, z = float(row['x']), float(row['y']), float(row['z'])
+                positions.append((x, y, z))
+
+    return np.array(positions, dtype=float)
+
+
+# ─────────────────────────────────────────────
+#  MATPLOTLIB DARK STYLE HELPERS
+# ─────────────────────────────────────────────
+
+BG     = "#050510"
+PANEL  = "#0d0d20"
+CYAN   = "#00e5ff"
+LIME   = "#39ff14"
+ORANGE = "#ff6b35"
+YELLOW = "#ffd700"
+MGENTA = "#ff00aa"
+GRAY   = "#3a3a5c"
+
+def style_ax3d(ax, title=""):
+    ax.set_facecolor(BG)
+    for pane in [ax.xaxis.pane, ax.yaxis.pane, ax.zaxis.pane]:
+        pane.fill = False
+        pane.set_edgecolor(GRAY)
+    ax.grid(True, color=GRAY, alpha=0.25, linewidth=0.5)
+    ax.tick_params(colors="#888888", labelsize=6)
+    ax.xaxis.label.set_color(CYAN)
+    ax.yaxis.label.set_color(CYAN)
+    ax.zaxis.label.set_color(CYAN)
+    if title:
+        ax.set_title(title, color=CYAN, fontsize=9, pad=4)
+
+def style_ax2d(ax, title="", xlabel="", ylabel=""):
+    ax.set_facecolor(PANEL)
+    for spine in ax.spines.values():
+        spine.set_color(GRAY)
+    ax.tick_params(colors="#888888", labelsize=7)
+    ax.grid(color=GRAY, alpha=0.3, linewidth=0.5)
+    if title:  ax.set_title(title, color=CYAN, fontsize=9, pad=4)
+    if xlabel: ax.set_xlabel(xlabel, color="#aaaacc", fontsize=8)
+    if ylabel: ax.set_ylabel(ylabel, color="#aaaacc", fontsize=8)
+
+
+# ─────────────────────────────────────────────
+#  MAIN INTERACTIVE FIGURE
+# ─────────────────────────────────────────────
+
+def launch_gui(positions: np.ndarray):
+    N = len(positions)
+
+    # ── Figure layout ────────────────────────
+    fig = plt.figure(figsize=(17, 9), facecolor=BG)
+    fig.suptitle("🛰  PHASED ARRAY RADAR — BEAM STEERING SIMULATOR",
+                 color=CYAN, fontsize=13, fontweight="bold",
+                 fontfamily="monospace", y=0.98)
+
+    gs = gridspec.GridSpec(
+        2, 3,
+        figure=fig,
+        left=0.04, right=0.97,
+        bottom=0.22, top=0.94,
+        hspace=0.35, wspace=0.28
+    )
+
+    ax_beam  = fig.add_subplot(gs[:, 0], projection="3d")   # large — 3D beam
+    ax_elem  = fig.add_subplot(gs[0, 1], projection="3d")   # element geometry
+    ax_az    = fig.add_subplot(gs[1, 1])                    # azimuth cut
+    ax_el    = fig.add_subplot(gs[0, 2])                    # elevation cut
+    ax_info  = fig.add_subplot(gs[1, 2])                    # info panel
+
+    # ── State ────────────────────────────────
+    state = {
+        "theta": 30.0,   # elevation steering angle  0–180°
+        "phi":    0.0,   # azimuth  steering angle   0–360°
+        "gain_norm": True,
+        "surf_obj": None,
+        "arrow_obj": None,
+    }
+
+    # ── Slider axes ──────────────────────────
+    sl_ax_t = plt.axes([0.07, 0.13, 0.40, 0.025], facecolor=PANEL)
+    sl_ax_p = plt.axes([0.07, 0.08, 0.40, 0.025], facecolor=PANEL)
+
+    sl_theta = Slider(sl_ax_t, "θ  Elevation (°)", 0, 180,
+                      valinit=state["theta"], valstep=1.0, color=CYAN)
+    sl_phi   = Slider(sl_ax_p, "φ  Azimuth   (°)", 0, 360,
+                      valinit=state["phi"],   valstep=1.0, color=LIME)
+
+    for sl in (sl_theta, sl_phi):
+        sl.label.set_color("white")
+        sl.label.set_fontsize(9)
+        sl.valtext.set_color(YELLOW)
+
+    # ── Reset / preset buttons ────────────────
+    btn_ax_r   = plt.axes([0.52, 0.09, 0.06, 0.04], facecolor=PANEL)
+    btn_ax_z   = plt.axes([0.59, 0.09, 0.09, 0.04], facecolor=PANEL)
+    btn_ax_45  = plt.axes([0.69, 0.09, 0.09, 0.04], facecolor=PANEL)
+    btn_ax_bs  = plt.axes([0.79, 0.09, 0.12, 0.04], facecolor=PANEL)
+
+    btn_reset  = Button(btn_ax_r,  "Reset",         color=PANEL, hovercolor="#1a1a38")
+    btn_zenith = Button(btn_ax_z,  "→ Zenith",      color=PANEL, hovercolor="#1a1a38")
+    btn_45     = Button(btn_ax_45, "→ 45° / 45°",   color=PANEL, hovercolor="#1a1a38")
+    btn_bs     = Button(btn_ax_bs, "→ Broadside",   color=PANEL, hovercolor="#1a1a38")
+
+    for b in (btn_reset, btn_zenith, btn_45, btn_bs):
+        b.label.set_color(CYAN)
+        b.label.set_fontsize(8)
+
+    # ── Resolution radio ─────────────────────
+    rad_ax = plt.axes([0.52, 0.03, 0.18, 0.06], facecolor=PANEL)
+    radio  = RadioButtons(rad_ax, ("Low res", "Med res", "High res"),
+                          active=1, activecolor=CYAN)
+    for lbl in radio.labels:
+        lbl.set_color("white")
+        lbl.set_fontsize(8)
+
+    RES_MAP = {"Low res": (36, 72), "Med res": (72, 144), "High res": (120, 240)}
+
+    # ─────────────────────────────────────────
+    #  DRAW ELEMENT ARRAY (static — only once)
+    # ─────────────────────────────────────────
+
+    def draw_elements():
+        ax_elem.cla()
+        style_ax3d(ax_elem, f"Array Geometry  ({N} elements)")
+
+        cmap = matplotlib.colormaps.get_cmap("plasma").resampled(N)
+        for i, pos in enumerate(positions):
+            color = cmap(i / max(N - 1, 1))
+            ax_elem.scatter(*pos, color=color, s=120,
+                            marker="^", edgecolors="white", linewidths=0.5, zorder=5)
+            ax_elem.text(pos[0], pos[1], pos[2],
+                         f" E{i+1}", color="white", fontsize=6, zorder=6)
+
+        # Bounding box lines
+        lo, hi = positions.min(0), positions.max(0)
+        for d in range(3):
+            ax_elem.plot([lo[0], hi[0]] if d == 0 else [lo[0]] * 2,
+                         [lo[1], hi[1]] if d == 1 else [lo[1]] * 2,
+                         [lo[2], hi[2]] if d == 2 else [lo[2]] * 2,
+                         color=GRAY, linewidth=0.5, alpha=0.4)
+
+        ax_elem.set_xlabel("X (λ)")
+        ax_elem.set_ylabel("Y (λ)")
+        ax_elem.set_zlabel("Z (λ)")
+
+    draw_elements()
+
+    # ─────────────────────────────────────────
+    #  DRAW BEAM (called on every update)
+    # ─────────────────────────────────────────
+
+    def draw_beam(theta_d, phi_d, res_key="Med res"):
+        rt, rp = RES_MAP[res_key]
+        X, Y, Z, pat, THETA, PHI = compute_pattern(positions, theta_d, phi_d, rt, rp)
+
+        ax_beam.cla()
+        style_ax3d(ax_beam,
+                   f"3-D Beam Pattern   θ={theta_d:.0f}°  φ={phi_d:.0f}°\n"
+                   f"Peak: {10*np.log10(pat.max()+1e-12):.1f} dB  ·  N={N} elements")
+
+        # Beam surface — colour-mapped by intensity
+        norm   = Normalize(vmin=pat.min(), vmax=pat.max())
+        colors = cm.plasma(norm(pat))
+
+        # Transpose because meshgrid is (phi, theta) → surface needs (rows=phi)
+        surf = ax_beam.plot_surface(
+            X.T, Y.T, Z.T,
+            facecolors=colors.transpose(1, 0, 2),
+            alpha=0.85, linewidth=0, antialiased=True
+        )
+
+        # Ghost unit sphere (context)
+        th = np.linspace(0, np.pi, 30)
+        ph = np.linspace(0, 2 * np.pi, 60)
+        TH, PH = np.meshgrid(th, ph)
+        Xs = 0.15 * np.sin(TH) * np.cos(PH)
+        Ys = 0.15 * np.sin(TH) * np.sin(PH)
+        Zs = 0.15 * np.cos(TH)
+        ax_beam.plot_wireframe(Xs, Ys, Zs, color=GRAY,
+                               alpha=0.15, linewidth=0.3, rstride=3, cstride=3)
+
+        # Steering arrow
+        max_r = np.max(np.sqrt(X**2 + Y**2 + Z**2))
+        arrow_scale = max(max_r * 1.25, 0.3)
+        ts = np.radians(theta_d)
+        ps = np.radians(phi_d)
+        dx = arrow_scale * np.sin(ts) * np.cos(ps)
+        dy = arrow_scale * np.sin(ts) * np.sin(ps)
+        dz = arrow_scale * np.cos(ts)
+        ax_beam.quiver(0, 0, 0, dx, dy, dz,
+                       color=YELLOW, linewidth=2.0,
+                       arrow_length_ratio=0.15)
+
+        # Element positions projected onto beam plot
+        ax_beam.scatter(positions[:, 0] * 0.05,
+                        positions[:, 1] * 0.05,
+                        positions[:, 2] * 0.05,
+                        color=LIME, s=20, marker="o",
+                        edgecolors="white", linewidths=0.3, zorder=5)
+
+        ax_beam.set_xlabel("X")
+        ax_beam.set_ylabel("Y")
+        ax_beam.set_zlabel("Z")
+
+    # ─────────────────────────────────────────
+    #  1-D CUTS
+    # ─────────────────────────────────────────
+
+    def draw_cuts(theta_d, phi_d):
+        # Azimuth cut
+        ax_az.cla()
+        phi_deg, az_db = azimuth_cut(positions, theta_d, phi_d)
+        ax_az.fill_between(phi_deg, az_db, az_db.min(),
+                           color=LIME, alpha=0.15)
+        ax_az.plot(phi_deg, az_db, color=LIME, linewidth=1.5)
+        ax_az.axvline(phi_d, color=YELLOW, linewidth=1.2, linestyle="--", alpha=0.8)
+        # 3dB lines
+        peak = az_db.max()
+        ax_az.axhline(peak - 3, color=ORANGE, linewidth=0.8, linestyle=":", alpha=0.7)
+        style_ax2d(ax_az, f"Azimuth Cut  θ={theta_d:.0f}°", "φ (°)", "|AF| (dB)")
+        ax_az.set_xlim(0, 360)
+        ax_az.set_ylim(az_db.min() - 2, peak + 2)
+
+        # Elevation cut
+        ax_el.cla()
+        tht_deg, el_db = elevation_cut(positions, theta_d, phi_d)
+        ax_el.fill_between(tht_deg, el_db, el_db.min(),
+                           color=MGENTA, alpha=0.15)
+        ax_el.plot(tht_deg, el_db, color=MGENTA, linewidth=1.5)
+        ax_el.axvline(theta_d, color=YELLOW, linewidth=1.2, linestyle="--", alpha=0.8)
+        peak2 = el_db.max()
+        ax_el.axhline(peak2 - 3, color=ORANGE, linewidth=0.8, linestyle=":", alpha=0.7)
+        style_ax2d(ax_el, f"Elevation Cut  φ={phi_d:.0f}°", "θ (°)", "|AF| (dB)")
+        ax_el.set_xlim(0, 180)
+        ax_el.set_ylim(el_db.min() - 2, peak2 + 2)
+
+    # ─────────────────────────────────────────
+    #  INFO PANEL
+    # ─────────────────────────────────────────
+
+    def draw_info(theta_d, phi_d):
+        ax_info.cla()
+        ax_info.set_facecolor(PANEL)
+        for spine in ax_info.spines.values():
+            spine.set_color(GRAY)
+        ax_info.set_xticks([])
+        ax_info.set_yticks([])
+
+        ts = np.radians(theta_d)
+        ps = np.radians(phi_d)
+
+        # Compute metrics
+        _, _, _, pat, _, _ = compute_pattern(positions, theta_d, phi_d, 72, 144)
+        peak_db = 10 * np.log10(pat.max() + 1e-12)
+
+        # Centroid of array
+        centroid = positions.mean(axis=0)
+        span     = positions.max(axis=0) - positions.min(axis=0)
+
+        ux = np.sin(ts) * np.cos(ps)
+        uy = np.sin(ts) * np.sin(ps)
+        uz = np.cos(ts)
+
+        lines = [
+            ("── ARRAY STATS ──────────────", CYAN),
+            (f"  Elements        : {N}", "white"),
+            (f"  Centroid        : ({centroid[0]:.2f}, {centroid[1]:.2f}, {centroid[2]:.2f}) λ", "white"),
+            (f"  Span X/Y/Z      : {span[0]:.2f} / {span[1]:.2f} / {span[2]:.2f} λ", "white"),
+            ("", "white"),
+            ("── BEAM DIRECTION ───────────", CYAN),
+            (f"  Elevation θ     : {theta_d:.0f}°", YELLOW),
+            (f"  Azimuth   φ     : {phi_d:.0f}°", YELLOW),
+            (f"  Unit vector     : ({ux:.3f}, {uy:.3f}, {uz:.3f})", "white"),
+            ("", "white"),
+            ("── PERFORMANCE ──────────────", CYAN),
+            (f"  Peak gain       : {peak_db:.1f} dB", LIME),
+            (f"  Array factor N  : {N} → {10*np.log10(N):.1f} dB (max)", "white"),
+            ("", "white"),
+            ("── CONTROLS ─────────────────", CYAN),
+            ("  θ slider → elevation", "#aaaacc"),
+            ("  φ slider → azimuth",  "#aaaacc"),
+            ("  Drag 3-D view to rotate", "#aaaacc"),
+        ]
+
+        for i, (text, color) in enumerate(lines):
+            ax_info.text(0.04, 0.97 - i * 0.057, text,
+                        transform=ax_info.transAxes,
+                        color=color, fontsize=7.5,
+                        fontfamily="monospace",
+                        verticalalignment="top")
+
+    # ─────────────────────────────────────────
+    #  FULL UPDATE
+    # ─────────────────────────────────────────
+
+    _res_key = ["Med res"]   # mutable reference
+
+    def update(theta_d=None, phi_d=None):
+        if theta_d is None: theta_d = state["theta"]
+        if phi_d   is None: phi_d   = state["phi"]
+        state["theta"] = theta_d
+        state["phi"]   = phi_d
+
+        draw_beam(theta_d, phi_d, _res_key[0])
+        draw_cuts(theta_d, phi_d)
+        draw_info(theta_d, phi_d)
+        fig.canvas.draw_idle()
+
+    # Initial render
+    update(state["theta"], state["phi"])
+
+    # ─────────────────────────────────────────
+    #  CALLBACKS
+    # ─────────────────────────────────────────
+
+    def on_sliders(val):
+        update(sl_theta.val, sl_phi.val)
+
+    def on_reset(event):
+        sl_theta.reset()
+        sl_phi.reset()
+
+    def on_zenith(event):
+        sl_theta.set_val(0)
+        sl_phi.set_val(0)
+
+    def on_45(event):
+        sl_theta.set_val(45)
+        sl_phi.set_val(45)
+
+    def on_broadside(event):
+        sl_theta.set_val(90)
+        sl_phi.set_val(0)
+
+    def on_radio(label):
+        _res_key[0] = label
+        update()
+
+    sl_theta.on_changed(on_sliders)
+    sl_phi.on_changed(on_sliders)
+    btn_reset.on_clicked(on_reset)
+    btn_zenith.on_clicked(on_zenith)
+    btn_45.on_clicked(on_45)
+    btn_bs.on_clicked(on_broadside)
+    radio.on_clicked(on_radio)
+
+    plt.show()
+
+
+# ─────────────────────────────────────────────
+#  ENTRY POINT
+# ─────────────────────────────────────────────
+
+if __name__ == "__main__":
+    matplotlib.rcParams["toolbar"] = "toolbar2"
+
+    positions = cli_input()
+
+    print("\n" + "─" * 60)
+    print(f"  Loaded {len(positions)} element(s). Launching visualiser…")
+    print("─" * 60 + "\n")
+
+    launch_gui(positions)
